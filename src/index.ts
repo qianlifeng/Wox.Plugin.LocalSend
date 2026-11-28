@@ -5,7 +5,7 @@ import { ReceiveHistory } from "./history"
 import { spawn } from "child_process"
 import * as os from "os"
 import { configureSender, sendFiles, sendText } from "./transfer"
-import * as crypto from "crypto"
+import { ResultRow, VisibleResults } from "./results"
 import * as fs from "fs"
 import * as path from "path"
 import * as util from "util"
@@ -18,8 +18,8 @@ type ToastAPI = PublicAPI & {
 let cachedDevices: LocalSendDevice[] = []
 let hasScanned = false
 let currentScan: Promise<void> | undefined
-let visibleResult: { ctx: Context; id: string; devices: string; waiting: boolean } | undefined
-let visibleHistory: { ctx: Context; id: string } | undefined
+let visible: VisibleResults | undefined
+let latestQuery: Query | undefined
 let receiveHistory: ReceiveHistory | undefined
 const receiveDirectory = path.join(os.homedir(), "Downloads", "LocalSend")
 const SCAN_INTERVAL_MS = 60_000
@@ -69,18 +69,10 @@ function mergeDevices(devices: LocalSendDevice[], expire: boolean): void {
   cachedDevices = Array.from(observedDevices.values(), entry => entry.device).sort((a, b) => a.alias.localeCompare(b.alias) || a.ip.localeCompare(b.ip))
 }
 
-async function refreshVisibleDevices(): Promise<void> {
-  const visible = visibleResult
-  if (!visible || (visible.devices === JSON.stringify(cachedDevices) && !(visible.waiting && !currentScan && hasScanned))) return
-  if ((await api.GetUpdatableResult(visible.ctx, visible.id)) && visibleResult === visible) {
-    await api.RefreshQuery(visible.ctx, { PreserveSelectedIndex: true })
-  }
-}
-
 function observeDevice(device: LocalSendDevice): void {
   if (stopped) return
   mergeDevices([device], false)
-  void refreshVisibleDevices().catch(() => {})
+  if (visible?.kind === "devices") void visible.sync()
 }
 
 function refreshDevices(ctx: Context): Promise<void> {
@@ -91,29 +83,15 @@ function refreshDevices(ctx: Context): Promise<void> {
       const devices = await findDevices(ctx, 3000, api)
       if (stopped) return
       mergeDevices(devices, true)
-      hasScanned = true
     } catch (error) {
       if (!stopped) await api.Log(ctx, "Error", `Device discovery failed: ${error}`)
     } finally {
+      hasScanned = true
       currentScan = undefined
     }
-    if (!stopped) await refreshVisibleDevices()
+    if (!stopped && visible?.kind === "devices") await visible.sync()
   })()
   return currentScan
-}
-
-function retryDiscovery(resultId: string) {
-  return async (ctx: Context) => {
-    try {
-      await api.UpdateResult(ctx, { Id: resultId, Title: "i18n:scanning", SubTitle: "i18n:please_wait", Actions: [] })
-    } catch {
-      // The query may have changed before the action ran.
-    }
-    await refreshDevices(ctx)
-    if (visibleResult?.id === resultId && (await api.GetUpdatableResult(ctx, resultId))) {
-      await api.RefreshQuery(ctx, { PreserveSelectedIndex: true })
-    }
-  }
 }
 
 function startBackgroundDiscovery(ctx: Context): void {
@@ -154,7 +132,8 @@ const createSendAction = (targetDevice: LocalSendDevice, payload: SendPayload, r
   const totalCount = typeof payload === "string" ? 1 : payload.length
   const unitKey = typeof payload === "string" ? "message_unit" : "files_unit"
   return async (actionCtx: Context) => {
-    visibleResult = undefined
+    const deviceList = visible
+    deviceList?.pauseForTransfer(resultId)
     await api.Log(actionCtx, "Info", `Sending ${totalCount} item(s) to ${targetDevice.alias}...`)
 
     // Helper to update UI
@@ -217,8 +196,8 @@ const createSendAction = (targetDevice: LocalSendDevice, payload: SendPayload, r
                 Name: "i18n:refresh_devices",
                 PreventHideAfterAction: true,
                 Action: async () => {
+                  deviceList?.resume()
                   await refreshDevices(actionCtx)
-                  await api.RefreshQuery(actionCtx, { PreserveSelectedIndex: true })
                 }
               }
             ]
@@ -271,14 +250,7 @@ export const plugin = {
     let receiveWatcher: fs.FSWatcher | undefined
     let notificationQueue = Promise.resolve()
     const refreshReceive = () => {
-      const visible = visibleHistory
-      if (!visible) return
-      void api
-        .GetUpdatableResult(visible.ctx, visible.id)
-        .then(async result => {
-          if (result && visibleHistory === visible) await api.RefreshQuery(visible.ctx, { PreserveSelectedIndex: true })
-        })
-        .catch(() => {})
+      if (visible?.kind === "history") void visible.sync()
     }
     const watchReceiveDirectory = () => {
       if (stopped || receiveWatcher || !fs.existsSync(receiveDirectory)) return
@@ -301,6 +273,7 @@ export const plugin = {
     }
     await api.OnUnload(ctx, async () => {
       stopped = true
+      visible?.close()
       if (scanTimer) clearTimeout(scanTimer)
       closeDiscovery?.()
       receiveWatcher?.close()
@@ -325,34 +298,38 @@ export const plugin = {
           }
           watchReceiveDirectory()
           refreshReceive()
-          notificationQueue = notificationQueue.then(async () => {
-            const counts = { image: 0, video: 0, audio: 0, file: 0 }
-            for (const file of receivedFiles) {
-              const extension = path.extname(file).toLowerCase()
-              const type = IMAGE_EXTENSIONS.has(extension) ? "image" : VIDEO_EXTENSIONS.has(extension) ? "video" : AUDIO_EXTENSIONS.has(extension) ? "audio" : "file"
-              counts[type]++
-            }
-            const parts = await Promise.all(
-              (Object.entries(counts) as Array<[keyof typeof counts, number]>).filter(([, count]) => count > 0).map(async ([type, count]) => {
-                const template = await api.GetTranslation(ctx, `received_${type}_${count === 1 ? "one" : "many"}`)
-                return util.format(template, count)
-              })
-            )
-            const result = await (api as ToastAPI).ShowToastMsg(ctx, {
-              Title: "i18n:received_title",
-              Message: parts.join(" · "),
-              Action: {
-                Name: "i18n:view_receive_history",
-                Action: async actionCtx => {
-                  await api.ShowApp(actionCtx)
-                  await api.ChangeQuery(actionCtx, { QueryType: "input", QueryText: "receive " })
-                }
+          notificationQueue = notificationQueue
+            .then(async () => {
+              const counts = { image: 0, video: 0, audio: 0, file: 0 }
+              for (const file of receivedFiles) {
+                const extension = path.extname(file).toLowerCase()
+                const type = IMAGE_EXTENSIONS.has(extension) ? "image" : VIDEO_EXTENSIONS.has(extension) ? "video" : AUDIO_EXTENSIONS.has(extension) ? "audio" : "file"
+                counts[type]++
               }
+              const parts = await Promise.all(
+                (Object.entries(counts) as Array<[keyof typeof counts, number]>)
+                  .filter(([, count]) => count > 0)
+                  .map(async ([type, count]) => {
+                    const template = await api.GetTranslation(ctx, `received_${type}_${count === 1 ? "one" : "many"}`)
+                    return util.format(template, count)
+                  })
+              )
+              const result = await (api as ToastAPI).ShowToastMsg(ctx, {
+                Title: "i18n:received_title",
+                Message: parts.join(" · "),
+                Action: {
+                  Name: "i18n:view_receive_history",
+                  Action: async actionCtx => {
+                    await api.ShowApp(actionCtx)
+                    await api.ChangeQuery(actionCtx, { QueryType: "input", QueryText: "receive " })
+                  }
+                }
+              })
+              if (!result.Success) await api.Log(ctx, "Error", `Could not show received file notification: ${result.ErrMsg}`)
             })
-            if (!result.Success) await api.Log(ctx, "Error", `Could not show received file notification: ${result.ErrMsg}`)
-          }).catch(error => {
-            void api.Log(ctx, "Error", `Could not show received file notification: ${error}`).catch(() => {})
-          })
+            .catch(error => {
+              void api.Log(ctx, "Error", `Could not show received file notification: ${error}`).catch(() => {})
+            })
         },
         53317,
         observeDevice
@@ -389,21 +366,27 @@ export const plugin = {
   },
 
   query: async (ctx: Context, query: Query): Promise<Result[]> => {
+    visible?.close()
+    visible = undefined
+    latestQuery = query
+    const show = (kind: "devices" | "history", read: () => ResultRow[]) => {
+      const list = new VisibleResults(api, ctx, query, kind, read)
+      if (latestQuery === query && !stopped) visible = list
+      return list.initial()
+    }
     const handoff = query.Type === "input" && !query.Search.trim() ? query.ContextData : undefined
     const handoffFile = handoff?.[HANDOFF_FILE_PATH_KEY]
     const handoffText = handoff?.[HANDOFF_TEXT_KEY]
     if (query.Type === "input" && query.TriggerKeyword === "receive" && handoffFile === undefined && !handoffText) {
-      visibleResult = undefined
-      return receiveHistoryResults(ctx, query.Search)
+      const [from, count] = await Promise.all([api.GetTranslation(ctx, "receive_sender"), api.GetTranslation(ctx, "receive_count")])
+      return show("history", () => receiveHistoryRows(query.Search, from, count))
     }
-    visibleHistory = undefined
     let payload: SendPayload | undefined
     if (handoffText) {
       payload = handoffText
     } else if (handoffFile !== undefined) {
       const stats = path.isAbsolute(handoffFile) ? await fs.promises.stat(handoffFile).catch(() => undefined) : undefined
       if (!stats?.isFile()) {
-        visibleResult = undefined
         return [{ Title: "i18n:no_files", SubTitle: "i18n:handoff_file_missing", Icon: { ImageType: "relative", ImageData: "images/app.png" } }]
       }
       payload = [handoffFile]
@@ -421,42 +404,18 @@ export const plugin = {
     if (!stopped && !currentScan && Date.now() - lastScanStartedAt >= QUERY_SCAN_INTERVAL_MS) {
       void refreshDevices(ctx)
     }
-    const devices = cachedDevices
-    const waiting = devices.length === 0 && (!hasScanned || !!currentScan)
-    const resultId = crypto.randomUUID()
-    const results: Result[] = devices.length
-      ? await devicesToResults(ctx, devices, payload)
-      : [
-          {
-            Id: resultId,
-            Title: waiting ? "i18n:scanning" : "i18n:no_devices_found",
-            SubTitle: waiting ? "i18n:please_wait" : "i18n:check_localsend",
-            Icon: { ImageType: "relative", ImageData: "images/app.png" },
-            Actions: !waiting
-              ? [
-                  {
-                    Name: "i18n:retry",
-                    IsDefault: true,
-                    PreventHideAfterAction: true,
-                    Action: retryDiscovery(resultId)
-                  }
-                ]
-              : []
-          }
-        ]
-    visibleResult = { ctx, id: results[0].Id!, devices: JSON.stringify(devices), waiting }
-    return results
+    const [sendTo, filesToSend] = await Promise.all([payload ? api.GetTranslation(ctx, "send_to") : "", Array.isArray(payload) && payload.length > 1 ? api.GetTranslation(ctx, "files_to_send") : ""])
+    return show("devices", () => deviceRows(payload, sendTo, filesToSend))
   }
 } satisfies Plugin
 
-async function receiveHistoryResults(ctx: Context, search: string): Promise<Result[]> {
+function receiveHistoryRows(search: string, fromTemplate: string, countTemplate: string): ResultRow[] {
   const term = search.trim().toLowerCase()
   const transfers = (receiveHistory?.list() || []).filter(
     transfer => !term || transfer.sender.toLowerCase().includes(term) || transfer.files.some(file => path.basename(file).toLowerCase().includes(term))
   )
-  const [fromTemplate, countTemplate] = await Promise.all([api.GetTranslation(ctx, "receive_sender"), api.GetTranslation(ctx, "receive_count")])
   const now = new Date()
-  const results: Result[] = transfers.map(transfer => {
+  const results: ResultRow[] = transfers.map(transfer => {
     const received = new Date(transfer.receivedAt)
     const today = received.getFullYear() === now.getFullYear() && received.getMonth() === now.getMonth() && received.getDate() === now.getDate()
     const time = today
@@ -509,57 +468,94 @@ async function receiveHistoryResults(ctx: Context, search: string): Promise<Resu
       }
     })
     return {
-      Id: crypto.randomUUID(),
-      IdentityKey: `receive:${transfer.sessionId}`,
-      Title: transfer.files.length ? path.basename(transfer.files[0]) : "i18n:receive_no_files",
-      SubTitle: `${util.format(fromTemplate, transfer.sender)} · ${time}`,
-      Group: today ? "i18n:receive_today" : "i18n:receive_history",
-      GroupScore: today ? 2 : 1,
-      Score: received.getTime(),
-      Tails: transfer.files.length > 1 ? [{ Type: "text", Text: util.format(countTemplate, transfer.files.length) }] : [],
-      Icon: { ImageType: "relative", ImageData: "images/app.png" },
-      Preview:
-        transfer.files.length === 1 ? { PreviewType: "file", PreviewData: transfer.files[0] } : { PreviewType: "text", PreviewData: transfer.files.map(file => `• ${path.basename(file)}`).join("\n") },
-      Actions: actions
+      // Group and score can only be set when Wox adds a row.
+      key: JSON.stringify([transfer.sessionId, transfer.receivedAt, today]),
+      version: JSON.stringify(transfer),
+      render: id => ({
+        Id: id,
+        IdentityKey: `receive:${transfer.sessionId}`,
+        Title: transfer.files.length ? path.basename(transfer.files[0]) : "i18n:receive_no_files",
+        SubTitle: `${util.format(fromTemplate, transfer.sender)} · ${time}`,
+        Group: today ? "i18n:receive_today" : "i18n:receive_history",
+        GroupScore: today ? 2 : 1,
+        Score: received.getTime(),
+        Tails: transfer.files.length > 1 ? [{ Type: "text", Text: util.format(countTemplate, transfer.files.length) }] : [],
+        Icon: { ImageType: "relative", ImageData: "images/app.png" },
+        Preview:
+          transfer.files.length === 1
+            ? { PreviewType: "file", PreviewData: transfer.files[0] }
+            : { PreviewType: "text", PreviewData: transfer.files.map(file => `• ${path.basename(file)}`).join("\n") },
+        Actions: actions
+      })
     }
   })
-  if (!results.length) results.push({ Id: crypto.randomUUID(), Title: "i18n:receive_empty", Icon: { ImageType: "relative", ImageData: "images/app.png" } })
-  visibleHistory = { ctx, id: results[0].Id! }
+  if (!results.length) results.push({ key: "", version: "empty", render: id => ({ Id: id, Title: "i18n:receive_empty", Icon: { ImageType: "relative", ImageData: "images/app.png" } }) })
   return results
 }
 
-async function devicesToResults(ctx: Context, devices: LocalSendDevice[], payload?: SendPayload): Promise<Result[]> {
-  const files = Array.isArray(payload) ? payload : []
-  const [sendToTpl, filesToSend] = await Promise.all([payload ? api.GetTranslation(ctx, "send_to") : "", files.length > 1 ? api.GetTranslation(ctx, "files_to_send") : ""])
-  return devices.map(device => {
-    const resultId = crypto.randomUUID()
-    const result: Result = {
-      Id: resultId,
-      Title: payload ? util.format(sendToTpl, device.alias) : device.alias,
-      SubTitle: formatDeviceSubtitle(device),
-      Icon: { ImageType: "relative", ImageData: "images/app.png" }
-    }
-    if (payload) {
-      result.Preview = {
-        PreviewType: files.length === 1 ? "file" : "text",
-        PreviewData: typeof payload === "string" ? payload : files.length === 1 ? files[0] : `${filesToSend}\n${files.map(p => `• ${p}`).join("\n")}`,
-        PreviewProperties: {
-          "i18n:device_label": device.alias,
-          "i18n:ip_label": device.ip,
-          "i18n:protocol_label": device.protocol.toUpperCase(),
-          ...(files.length ? { "i18n:file_count_label": files.length.toString() } : {})
-        }
+function deviceRows(payload: SendPayload | undefined, sendToTpl: string, filesToSend: string): ResultRow[] {
+  if (!cachedDevices.length) {
+    const waiting = !hasScanned || !!currentScan
+    return [
+      {
+        key: "",
+        version: waiting ? "scanning" : "empty",
+        render: id => ({
+          Id: id,
+          Title: waiting ? "i18n:scanning" : "i18n:no_devices_found",
+          SubTitle: waiting ? "i18n:please_wait" : "i18n:check_localsend",
+          Icon: { ImageType: "relative", ImageData: "images/app.png" },
+          Actions: waiting
+            ? []
+            : [
+                {
+                  Name: "i18n:retry",
+                  IsDefault: true,
+                  PreventHideAfterAction: true,
+                  Action: async ctx => {
+                    const scan = refreshDevices(ctx)
+                    if (visible?.kind === "devices") await visible.sync()
+                    await scan
+                  }
+                }
+              ]
+        })
       }
-      result.Actions = [
-        {
-          Name: "i18n:send",
-          PreventHideAfterAction: true,
-          Action: createSendAction(device, payload, resultId)
+    ]
+  }
+  const files = Array.isArray(payload) ? payload : []
+  return cachedDevices.map(device => ({
+    key: device.fingerprint || device.ip,
+    version: JSON.stringify(device),
+    render: resultId => {
+      const result: Result = {
+        Id: resultId,
+        Title: payload ? util.format(sendToTpl, device.alias) : device.alias,
+        SubTitle: formatDeviceSubtitle(device),
+        Icon: { ImageType: "relative", ImageData: "images/app.png" }
+      }
+      if (payload) {
+        result.Preview = {
+          PreviewType: files.length === 1 ? "file" : "text",
+          PreviewData: typeof payload === "string" ? payload : files.length === 1 ? files[0] : `${filesToSend}\n${files.map(p => `• ${p}`).join("\n")}`,
+          PreviewProperties: {
+            "i18n:device_label": device.alias,
+            "i18n:ip_label": device.ip,
+            "i18n:protocol_label": device.protocol.toUpperCase(),
+            ...(files.length ? { "i18n:file_count_label": files.length.toString() } : {})
+          }
         }
-      ]
+        result.Actions = [
+          {
+            Name: "i18n:send",
+            PreventHideAfterAction: true,
+            Action: createSendAction(device, payload, resultId)
+          }
+        ]
+      }
+      return result
     }
-    return result
-  })
+  }))
 }
 
 function formatDeviceSubtitle(device: LocalSendDevice): string {

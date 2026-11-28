@@ -18,7 +18,7 @@ jest.mock("./transfer", () => ({ sendFiles: jest.fn(), sendText: jest.fn(), conf
 const ctx = {} as Context
 const phone = { alias: "Phone", fingerprint: "phone", ip: "192.168.1.2", port: 53317, protocol: "https", version: "2.0", deviceModel: null, deviceType: "mobile" } as LocalSendDevice
 const tablet = { ...phone, alias: "Tablet", fingerprint: "tablet", ip: "192.168.1.3" }
-const query = (type: "input" | "selection", overrides = {}) => ({ Type: type, TriggerKeyword: "send", Search: "", ...overrides }) as Query
+const query = (type: "input" | "selection", overrides = {}) => ({ Id: "query-id", SessionId: "session-id", Type: type, TriggerKeyword: "send", Search: "", ...overrides }) as Query
 
 it("lists cached devices and refreshes visible results after background scans", async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "plugin.json"), "utf8")) as { Features: Array<{ Name: string }>; I18n: Record<string, Record<string, string>> }
@@ -38,6 +38,7 @@ it("lists cached devices and refreshes visible results after background scans", 
   jest.mocked(os.homedir).mockReturnValue(cacheDir)
   const { plugin } = await import("./index")
   let chinese = false
+  const removeResult = jest.fn().mockResolvedValue({ Success: true })
   const api = {
     Log: jest.fn().mockResolvedValue(undefined),
     OnUnload: jest.fn().mockResolvedValue(undefined),
@@ -46,9 +47,9 @@ it("lists cached devices and refreshes visible results after background scans", 
       .fn()
       .mockImplementation(
         async (_ctx: Context, key: string) =>
-          (({ send_to: "Send to %s", files_to_send: chinese ? "待发送文件:" : "Files to send:", receive_sender: "From %s", receive_count: "%d files" }) as Record<string, string>)[
-            key
-          ] || (key.startsWith("received_") ? manifest.I18n[chinese ? "zh_CN" : "en_US"][key] : undefined) || key
+          (({ send_to: "Send to %s", files_to_send: chinese ? "待发送文件:" : "Files to send:", receive_sender: "From %s", receive_count: "%d files" }) as Record<string, string>)[key] ||
+          (key.startsWith("received_") ? manifest.I18n[chinese ? "zh_CN" : "en_US"][key] : undefined) ||
+          key
       ),
     Notify: jest.fn().mockResolvedValue(undefined),
     Copy: jest.fn().mockResolvedValue(undefined),
@@ -56,18 +57,41 @@ it("lists cached devices and refreshes visible results after background scans", 
     ShowApp: jest.fn().mockResolvedValue(undefined),
     ChangeQuery: jest.fn().mockResolvedValue(undefined),
     GetUpdatableResult: jest.fn().mockResolvedValue({}),
-    RefreshQuery: jest.fn().mockResolvedValue(undefined),
+    PushResults: jest.fn().mockResolvedValue(true),
+    RemoveResult: removeResult,
     UpdateResult: jest.fn().mockResolvedValue(true)
   } as unknown as PublicAPI
 
   await plugin.init(ctx, { API: api } as PluginInitParams)
-  const initial = await plugin.query(ctx, query("input"))
+  const selectionQuery = query("selection", { Selection: { FilePaths: [__filename] } })
+  const initial = await plugin.query(ctx, selectionQuery)
   expect(initial[0].Title).toBe("i18n:scanning")
   expect(scan).toHaveBeenCalledTimes(1)
 
   finishScan([phone, tablet])
   await jest.advanceTimersByTimeAsync(0)
-  expect(api.RefreshQuery).toHaveBeenCalledTimes(1)
+  const preview = { PreviewType: "file", PreviewData: __filename }
+  expect(api.UpdateResult).toHaveBeenCalledWith(ctx, expect.objectContaining({ Id: initial[0].Id, Title: "Send to Phone", Preview: expect.objectContaining(preview) }))
+  expect(api.PushResults).toHaveBeenCalledWith(ctx, selectionQuery, [expect.objectContaining({ Title: "Send to Tablet", Preview: expect.objectContaining(preview) })])
+  const appended = jest.mocked(api.PushResults).mock.calls[0][2][0]
+  const discovered = jest.mocked(startDiscovery).mock.calls[0][3]!
+  discovered(tablet)
+  discovered(tablet)
+  await jest.advanceTimersByTimeAsync(0)
+  expect(api.UpdateResult).toHaveBeenCalledTimes(1)
+  expect(api.PushResults).toHaveBeenCalledTimes(1)
+  const renamed = { ...tablet, alias: "Renamed" }
+  discovered(renamed)
+  await jest.advanceTimersByTimeAsync(0)
+  expect(api.UpdateResult).toHaveBeenLastCalledWith(ctx, expect.objectContaining({ Id: appended.Id, Title: "Send to Renamed" }))
+  const updated = jest.mocked(api.UpdateResult).mock.calls[1][1]
+  const actionForUpdatedDevice = updated.Actions![0]
+  if (!("Action" in actionForUpdatedDevice)) throw new Error("Expected a send action")
+  jest.mocked(sendFiles).mockResolvedValueOnce(true)
+  await actionForUpdatedDevice.Action(ctx, {} as never)
+  expect(sendFiles).toHaveBeenCalledWith(expect.objectContaining(renamed), [__filename], expect.any(Function), expect.any(Function))
+  jest.mocked(sendFiles).mockClear()
+  discovered(tablet)
   const listed = await plugin.query(ctx, query("input"))
   expect(listed.map(result => result.Title)).toEqual(["Phone", "Tablet"])
   expect(scan).toHaveBeenCalledTimes(1)
@@ -144,9 +168,11 @@ it("lists cached devices and refreshes visible results after background scans", 
   expect(jest.mocked(api.Notify).mock.calls.length).toBe(successNotifications)
   await jest.advanceTimersByTimeAsync(60_000)
   expect(scan).toHaveBeenCalledTimes(2)
-  expect((await plugin.query(ctx, query("input"))).map(result => result.Title)).toEqual(["Phone", "Tablet"])
+  const beforeExpiry = await plugin.query(ctx, query("input"))
+  expect(beforeExpiry.map(result => result.Title)).toEqual(["Phone", "Tablet"])
   scan.mockResolvedValueOnce([])
   await jest.advanceTimersByTimeAsync(60_000)
+  expect(removeResult).toHaveBeenCalledWith(ctx, { ResultId: beforeExpiry[0].Id })
   expect((await plugin.query(ctx, query("input"))).map(result => result.Title)).toEqual(["Tablet"])
   scan.mockResolvedValueOnce([])
   await jest.advanceTimersByTimeAsync(60_000)
@@ -169,6 +195,7 @@ it("lists cached devices and refreshes visible results after background scans", 
   expect(scan).toHaveBeenCalledTimes(5)
   finishRetry([])
   await Promise.all([firstRetry, secondRetry])
+  expect(api.UpdateResult).toHaveBeenLastCalledWith(ctx, expect.objectContaining({ Id: empty.Id, Title: "i18n:no_devices_found" }))
   expect((await plugin.query(ctx, query("input")))[0].Title).toBe("i18n:no_devices_found")
   await jest.advanceTimersByTimeAsync(16_000)
   let finishAutomatic!: (devices: LocalSendDevice[]) => void
@@ -181,7 +208,6 @@ it("lists cached devices and refreshes visible results after background scans", 
   expect((await plugin.query(ctx, query("input")))[0].Title).toBe("i18n:scanning")
   await jest.advanceTimersByTimeAsync(0)
   expect(scan).toHaveBeenCalledTimes(6)
-  const discovered = jest.mocked(startDiscovery).mock.calls[0][3]!
   discovered(phone)
   await jest.advanceTimersByTimeAsync(0)
   expect((await plugin.query(ctx, query("input"))).map(result => result.Title)).toEqual(["Phone"])
@@ -199,9 +225,16 @@ it("lists cached devices and refreshes visible results after background scans", 
   fs.mkdirSync(transfer2, { recursive: true })
   for (const file of [path.join(transfer1, "one.txt"), path.join(transfer1, "two.txt"), path.join(transfer2, "three.txt")]) fs.writeFileSync(file, "data")
   fs.writeFileSync(path.join(transfer2, "three.txt"), "可口可乐\n第二行")
+  const receiveQuery = query("input", { TriggerKeyword: "receive", Id: "history" })
+  const [emptyHistory] = await plugin.query(ctx, receiveQuery)
   receive(path.join(transfer1, "one.txt"), "transfer-1", "Phone", ["one.txt"])
+  await jest.advanceTimersByTimeAsync(0)
+  expect(api.PushResults).toHaveBeenLastCalledWith(ctx, receiveQuery, [expect.objectContaining({ Title: "one.txt" })])
+  expect(removeResult).toHaveBeenCalledWith(ctx, { ResultId: emptyHistory.Id })
+  const firstHistoryRow = jest.mocked(api.PushResults).mock.calls.slice(-1)[0][2][0]
   receive(path.join(transfer1, "two.txt"), "transfer-1", "Phone", ["one.txt", "two.txt"])
   await jest.advanceTimersByTimeAsync(1000)
+  expect(api.UpdateResult).toHaveBeenCalledWith(ctx, expect.objectContaining({ Id: firstHistoryRow.Id, Tails: [{ Type: "text", Text: "2 files" }] }))
   receive(path.join(transfer2, "three.txt"), "transfer-2", "Tablet", ["photo.JPG", "photo.heic", "clip.mp4", "sound.mp3", "three.txt"])
   await jest.advanceTimersByTimeAsync(0)
   const toastCalls = (api as unknown as { ShowToastMsg: jest.Mock }).ShowToastMsg.mock.calls
