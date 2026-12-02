@@ -75,12 +75,12 @@ function observeDevice(device: LocalSendDevice): void {
   if (visible?.kind === "devices") void visible.sync()
 }
 
-function refreshDevices(ctx: Context): Promise<void> {
+function refreshDevices(ctx: Context, httpFallback: boolean = true): Promise<void> {
   if (currentScan) return currentScan
   lastScanStartedAt = Date.now()
   currentScan = (async () => {
     try {
-      const devices = await findDevices(ctx, 3000, api)
+      const devices = await findDevices(ctx, 3000, api, { httpFallback })
       if (stopped) return
       mergeDevices(devices, true)
     } catch (error) {
@@ -96,7 +96,10 @@ function refreshDevices(ctx: Context): Promise<void> {
 
 function startBackgroundDiscovery(ctx: Context): void {
   const scan = async () => {
-    await refreshDevices(ctx)
+    // Periodic idle refreshes rely on multicast (with automatic HTTP fallback in discovery.ts if
+    // multicast failed to bind) once initial discovery finishes and no device picker is open.
+    const httpFallback = !hasScanned || visible?.kind === "devices"
+    await refreshDevices(ctx, httpFallback)
     if (!stopped) scanTimer = setTimeout(scan, SCAN_INTERVAL_MS).unref()
   }
   void scan()

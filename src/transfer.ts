@@ -32,10 +32,13 @@ type TransferError = (error: Error, fileName: string) => void | Promise<void>
 
 let senderInfo: ReceiverIdentity
 let senderCredentials: { key: string; cert: string }
+let senderHttpsAgent: https.Agent | undefined
 
 export function configureSender(identity: ReceiverIdentity, credentials: { key: string; cert: string }): void {
   senderInfo = identity
   senderCredentials = credentials
+  senderHttpsAgent?.destroy()
+  senderHttpsAgent = typeof https.Agent === "function" ? new https.Agent({ keepAlive: false, ...credentials, rejectUnauthorized: false }) : undefined
 }
 
 // Get MIME type
@@ -123,8 +126,7 @@ function makeRequest(
       path: requestPath,
       method,
       headers,
-      ...(device.protocol === "https" ? senderCredentials : {}),
-      rejectUnauthorized: false, // Ignore self-signed certificates
+      ...(device.protocol === "https" ? (senderHttpsAgent ? { agent: senderHttpsAgent } : { ...senderCredentials, rejectUnauthorized: false }) : {}),
       timeout: timeout
     }
 

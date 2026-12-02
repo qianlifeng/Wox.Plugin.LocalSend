@@ -8,11 +8,22 @@ import { ReceiverIdentity } from "./receiver"
 // LocalSend default configuration
 const DEFAULT_PORT = 53317
 const MULTICAST_ADDRESS = "224.0.0.167"
+const MAX_SCAN_CONCURRENCY = 24
+const MAX_PROBE_TIMEOUT_MS = 800
 let identity: ReceiverIdentity
 let credentials: { key: string; cert: string }
 let multicastSocket: dgram.Socket | undefined
 const multicastDevices = new Map<string, LocalSendDevice>()
 let onDeviceFound: ((device: LocalSendDevice) => void) | undefined
+const activeScanAborters = new Set<() => void>()
+
+export interface ScanOptions {
+  httpFallback?: boolean
+}
+
+export function isMulticastActive(): boolean {
+  return Boolean(multicastSocket)
+}
 
 // Device type
 export type DeviceType = "mobile" | "desktop" | "web" | "headless" | "server"
@@ -51,13 +62,47 @@ function getLocalIPs(): string[] {
   return ips
 }
 
+// Skip link-local (169.254.0.0/16) and CGNAT/Tailscale (100.64.0.0/10) virtual interfaces during HTTP fallback sweeps.
+function isScannableLanIP(ip: string): boolean {
+  const parts = ip.split(".").map(Number)
+  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return false
+  }
+  if (parts[0] === 169 && parts[1] === 254) {
+    return false
+  }
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) {
+    return false
+  }
+  return true
+}
+
 // Get device info via HTTP registration
-async function registerWithDevice(ip: string, port: number, protocol: "http" | "https"): Promise<LocalSendDevice | null> {
+async function registerWithDevice(
+  ip: string,
+  port: number,
+  protocol: "http" | "https",
+  probeTimeoutMs: number,
+  agent?: http.Agent | https.Agent,
+  activeRequests?: Set<http.ClientRequest>,
+  isCancelled?: () => boolean
+): Promise<LocalSendDevice | null> {
+  if (isCancelled?.()) {
+    return null
+  }
   return new Promise(resolve => {
+    let settled = false
+    const finish = (device: LocalSendDevice | null) => {
+      if (settled) return
+      settled = true
+      activeRequests?.delete(req)
+      resolve(device)
+    }
+
     const deviceInfo = getLocalDeviceInfo(false)
     const postData = JSON.stringify(deviceInfo)
 
-    const options = {
+    const options: https.RequestOptions = {
       hostname: ip,
       port: port,
       path: "/api/localsend/v2/register",
@@ -66,9 +111,8 @@ async function registerWithDevice(ip: string, port: number, protocol: "http" | "
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(postData)
       },
-      ...(protocol === "https" ? credentials : {}),
-      rejectUnauthorized: false, // Ignore self-signed certificates
-      timeout: 1000
+      ...(agent ? { agent } : protocol === "https" ? { ...credentials, rejectUnauthorized: false } : {}),
+      timeout: probeTimeoutMs
     }
 
     const client = protocol === "https" ? https : http
@@ -79,29 +123,42 @@ async function registerWithDevice(ip: string, port: number, protocol: "http" | "
       })
       res.on("end", () => {
         try {
-          if (res.statusCode !== 200) return resolve(null)
+          if (res.statusCode !== 200) return finish(null)
           const device = JSON.parse(data) as Omit<LocalSendDevice, "ip">
-          if (typeof device.alias !== "string" || typeof device.fingerprint !== "string") return resolve(null)
-          resolve({
+          if (typeof device.alias !== "string" || typeof device.fingerprint !== "string") return finish(null)
+          finish({
             ...device,
             protocol: device.protocol || protocol,
             port: device.port || port || 53317,
             ip
           })
         } catch {
-          resolve(null)
+          finish(null)
         }
       })
+      res.on("error", () => finish(null))
     })
 
+    activeRequests?.add(req)
+
     req.on("error", () => {
-      resolve(null)
+      finish(null)
+    })
+
+    req.on("close", () => {
+      finish(null)
     })
 
     req.on("timeout", () => {
       req.destroy()
-      resolve(null)
+      finish(null)
     })
+
+    if (isCancelled?.()) {
+      req.destroy()
+      finish(null)
+      return
+    }
 
     req.write(postData)
     req.end()
@@ -185,44 +242,113 @@ export async function startDiscovery(
   announce(true)
   return () => {
     if (multicastSocket === socket) multicastSocket = undefined
+    for (const abort of Array.from(activeScanAborters)) {
+      abort()
+    }
     socket.close()
     multicastDevices.clear()
     onDeviceFound = undefined
   }
 }
 
-export async function scanNetwork(ctx: Context, timeoutMs: number = 5000, api: PublicAPI): Promise<LocalSendDevice[]> {
+export async function scanNetwork(ctx: Context, timeoutMs: number = 5000, api: PublicAPI, options?: ScanOptions): Promise<LocalSendDevice[]> {
   await api.Log(ctx, "Info", "Scanning network for devices...")
-  const localIPs = getLocalIPs()
-  const devices: LocalSendDevice[] = []
-  const subnets = new Set(localIPs.map(ip => ip.split(".").slice(0, 3).join(".")))
+  multicastDevices.clear()
+  announce(true)
 
+  const useHttpFallback = options?.httpFallback !== false || !multicastSocket
+  if (!useHttpFallback) {
+    await new Promise(resolve => setTimeout(resolve, timeoutMs))
+    const unique = new Map<string, LocalSendDevice>()
+    for (const device of Array.from(multicastDevices.values())) unique.set(device.fingerprint || device.ip, device)
+    return Array.from(unique.values()).sort((a, b) => a.alias.localeCompare(b.alias) || a.ip.localeCompare(b.ip))
+  }
+
+  const localIPs = getLocalIPs()
+  const localIPSet = new Set(localIPs)
+  const devices: LocalSendDevice[] = []
+  const subnets = new Set(localIPs.filter(isScannableLanIP).map(ip => ip.split(".").slice(0, 3).join(".")))
+  const targets: string[] = []
   for (const subnet of Array.from(subnets)) {
     for (let i = 1; i <= 254; i++) {
       const targetIP = `${subnet}.${i}`
-      if (localIPs.includes(targetIP)) continue
-      for (const protocol of ["https", "http"] as const) {
-        void registerWithDevice(targetIP, DEFAULT_PORT, protocol).then(device => {
-          if (device) {
-            devices.push(device)
-            onDeviceFound?.(device)
-          }
-        })
+      if (!localIPSet.has(targetIP)) {
+        targets.push(targetIP)
       }
     }
   }
 
-  multicastDevices.clear()
-  announce(true)
-  await new Promise(resolve => setTimeout(resolve, timeoutMs))
+  const activeRequests = new Set<http.ClientRequest>()
+  let cancelled = false
+  let deadlineTimer: NodeJS.Timeout | undefined
+  let resolveDeadline: (() => void) | undefined
+  const abortScan = () => {
+    if (cancelled) return
+    cancelled = true
+    if (deadlineTimer) {
+      clearTimeout(deadlineTimer)
+      deadlineTimer = undefined
+    }
+    for (const req of Array.from(activeRequests)) {
+      req.destroy()
+    }
+    activeRequests.clear()
+    resolveDeadline?.()
+    resolveDeadline = undefined
+  }
+  activeScanAborters.add(abortScan)
+
+  const probeTimeoutMs = Math.max(100, Math.min(MAX_PROBE_TIMEOUT_MS, timeoutMs))
+  const httpsAgent = typeof https.Agent === "function" ? new https.Agent({ keepAlive: false, maxSockets: MAX_SCAN_CONCURRENCY, ...credentials, rejectUnauthorized: false }) : undefined
+  const httpAgent = typeof http.Agent === "function" ? new http.Agent({ keepAlive: false, maxSockets: MAX_SCAN_CONCURRENCY }) : undefined
+
+  const hasMulticastIP = (ip: string): boolean => {
+    for (const device of Array.from(multicastDevices.values())) {
+      if (device.ip === ip) return true
+    }
+    return false
+  }
+
+  let nextIndex = 0
+  const workerCount = Math.min(MAX_SCAN_CONCURRENCY, targets.length)
+  const runWorker = async () => {
+    while (!cancelled && nextIndex < targets.length) {
+      const targetIP = targets[nextIndex++]
+      if (hasMulticastIP(targetIP)) continue
+      let device = await registerWithDevice(targetIP, DEFAULT_PORT, "https", probeTimeoutMs, httpsAgent, activeRequests, () => cancelled)
+      if (!device && !cancelled && !hasMulticastIP(targetIP)) {
+        device = await registerWithDevice(targetIP, DEFAULT_PORT, "http", probeTimeoutMs, httpAgent, activeRequests, () => cancelled)
+      }
+      if (device) {
+        devices.push(device)
+        onDeviceFound?.(device)
+      }
+    }
+  }
+
+  try {
+    const deadlineWait = new Promise<void>(resolve => {
+      resolveDeadline = resolve
+      deadlineTimer = setTimeout(() => {
+        abortScan()
+      }, timeoutMs)
+    })
+    await Promise.all([deadlineWait, Promise.all(Array.from({ length: workerCount }, () => runWorker()))])
+  } finally {
+    abortScan()
+    activeScanAborters.delete(abortScan)
+    httpsAgent?.destroy()
+    httpAgent?.destroy()
+  }
+
   const allDevices = [...devices, ...Array.from(multicastDevices.values())]
   const unique = new Map<string, LocalSendDevice>()
   for (const device of allDevices) unique.set(device.fingerprint || device.ip, device)
   return Array.from(unique.values()).sort((a, b) => a.alias.localeCompare(b.alias) || a.ip.localeCompare(b.ip))
 }
 
-export async function findDevices(ctx: Context, timeoutMs: number = 3000, api: PublicAPI): Promise<LocalSendDevice[]> {
-  const devices = await scanNetwork(ctx, timeoutMs, api)
+export async function findDevices(ctx: Context, timeoutMs: number = 3000, api: PublicAPI, options?: ScanOptions): Promise<LocalSendDevice[]> {
+  const devices = await scanNetwork(ctx, timeoutMs, api, options)
   await api.Log(ctx, "Info", "Network scan found devices: " + devices.length)
   return devices
 }
