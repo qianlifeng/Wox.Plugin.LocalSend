@@ -1,4 +1,4 @@
-import { Context, Plugin, PluginInitParams, PublicAPI, Query, Result, ResultAction } from "@wox-launcher/wox-plugin"
+import { ActionContext, Context, Plugin, PluginInitParams, PublicAPI, Query, RestoreQueryResultRequest, Result, ResultAction } from "@wox-launcher/wox-plugin"
 import { findDevices, LocalSendDevice, startDiscovery } from "./discovery"
 import { startReceiver } from "./receiver"
 import { ReceiveHistory } from "./history"
@@ -134,17 +134,18 @@ function expandDirectories(paths: string[]): string[] {
 const createSendAction = (targetDevice: LocalSendDevice, payload: SendPayload, resultId: string) => {
   const totalCount = typeof payload === "string" ? 1 : payload.length
   const unitKey = typeof payload === "string" ? "message_unit" : "files_unit"
-  return async (actionCtx: Context) => {
+  return async (actionCtx: Context, actionContext?: ActionContext) => {
+    const activeResultId = actionContext?.ResultId || resultId
     const deviceList = visible
-    deviceList?.pauseForTransfer(resultId)
+    deviceList?.pauseForTransfer(activeResultId)
     await api.Log(actionCtx, "Info", `Sending ${totalCount} item(s) to ${targetDevice.alias}...`)
 
     // Helper to update UI
     const updateProgress = async (idx: number, total: number, currentFile: string) => {
       await api.Log(actionCtx, "Info", `Sending ${idx + 1}/${total}: ${currentFile}`)
-      await api.Log(actionCtx, "Debug", `Trying to update result with id: ${resultId}`)
+      await api.Log(actionCtx, "Debug", `Trying to update result with id: ${activeResultId}`)
       try {
-        const result = await api.GetUpdatableResult(actionCtx, resultId)
+        const result = await api.GetUpdatableResult(actionCtx, activeResultId)
         if (result) {
           if (idx < total) {
             const sendingTpl = await api.GetTranslation(actionCtx, "sending")
@@ -183,7 +184,7 @@ const createSendAction = (targetDevice: LocalSendDevice, payload: SendPayload, r
       const reportError = async (error: Error, fileName: string) => {
         const errorMsg = error.message
         try {
-          const result = await api.GetUpdatableResult(actionCtx, resultId)
+          const result = await api.GetUpdatableResult(actionCtx, activeResultId)
           if (result) {
             result.Title = "i18n:failed_to_send"
             result.Tails = []
@@ -193,7 +194,7 @@ const createSendAction = (targetDevice: LocalSendDevice, payload: SendPayload, r
               {
                 Name: "i18n:retry_send",
                 PreventHideAfterAction: true,
-                Action: createSendAction(targetDevice, payload, resultId)
+                Action: createSendAction(targetDevice, payload, activeResultId)
               },
               {
                 Name: "i18n:refresh_devices",
@@ -229,7 +230,7 @@ const createSendAction = (targetDevice: LocalSendDevice, payload: SendPayload, r
 
       // Show error in result
       try {
-        const result = await api.GetUpdatableResult(actionCtx, resultId)
+        const result = await api.GetUpdatableResult(actionCtx, activeResultId)
         if (result) {
           result.Title = "i18n:failed_to_send"
           result.Tails = []
@@ -385,14 +386,17 @@ export const plugin = {
       return show("history", () => receiveHistoryRows(query.Search, from, count))
     }
     let payload: SendPayload | undefined
+    let transientPayload = false
     if (handoffText) {
       payload = handoffText
+      transientPayload = true
     } else if (handoffFile !== undefined) {
       const stats = path.isAbsolute(handoffFile) ? await fs.promises.stat(handoffFile).catch(() => undefined) : undefined
       if (!stats?.isFile()) {
         return [{ Title: "i18n:no_files", SubTitle: "i18n:handoff_file_missing", Icon: { ImageType: "relative", ImageData: "images/app.png" } }]
       }
       payload = [handoffFile]
+      transientPayload = true
     } else if (query.Type === "selection") {
       if (!query.Selection?.FilePaths?.length) return []
       const filePaths = expandDirectories(query.Selection.FilePaths)
@@ -400,6 +404,7 @@ export const plugin = {
         return [{ Title: "i18n:no_files", SubTitle: "i18n:folders_empty", Icon: { ImageType: "relative", ImageData: "images/app.png" } }]
       }
       payload = filePaths
+      transientPayload = true
     } else if (query.Search.trim() !== "") {
       payload = query.Search
     }
@@ -408,9 +413,141 @@ export const plugin = {
       void refreshDevices(ctx)
     }
     const [sendTo, filesToSend] = await Promise.all([payload ? api.GetTranslation(ctx, "send_to") : "", Array.isArray(payload) && payload.length > 1 ? api.GetTranslation(ctx, "files_to_send") : ""])
-    return show("devices", () => deviceRows(payload, sendTo, filesToSend))
+    return show("devices", () => deviceRows(payload, sendTo, filesToSend, !transientPayload))
+  },
+
+  restoreQueryResult: async (ctx: Context, request: RestoreQueryResultRequest): Promise<Result | null> => {
+    const kind = request.Data.kind
+    if (kind === "receive") {
+      const sessionId = request.Data.sessionId
+      if (!sessionId) return null
+      const transfer = (receiveHistory?.list() || []).find(item => item.sessionId === sessionId)
+      if (!transfer || !transfer.files.length) return null
+      const [fromTemplate, countTemplate] = await Promise.all([api.GetTranslation(ctx, "receive_sender"), api.GetTranslation(ctx, "receive_count")])
+      return buildReceiveHistoryResult(transfer, fromTemplate, countTemplate, new Date(), "")
+    }
+
+    if (kind === "device" || kind === "send-text") {
+      const fingerprint = request.Data.fingerprint || ""
+      const ip = request.Data.ip || ""
+      let device = findCachedDevice(fingerprint, ip)
+      if (!device && !hasScanned && !stopped) {
+        await refreshDevices(ctx)
+        device = findCachedDevice(fingerprint, ip)
+      }
+      if (!device) {
+        throw new Error(`LocalSend device unavailable: ${fingerprint || ip}`)
+      }
+      if (kind === "send-text") {
+        const text = request.Data.text
+        if (!text) return null
+        const sendToTpl = await api.GetTranslation(ctx, "send_to")
+        return buildDeviceResult(device, text, sendToTpl, "", "", true)
+      }
+      return buildDeviceResult(device, undefined, "", "", "", true)
+    }
+
+    return null
   }
 } satisfies Plugin
+
+function findCachedDevice(fingerprint: string, ip: string): LocalSendDevice | undefined {
+  if (fingerprint) {
+    const byFingerprint = cachedDevices.find(device => device.fingerprint === fingerprint)
+    if (byFingerprint) return byFingerprint
+  }
+  if (ip) {
+    return cachedDevices.find(device => device.ip === ip)
+  }
+  return undefined
+}
+
+function buildReceiveHistoryResult(
+  transfer: ReturnType<ReceiveHistory["list"]>[number],
+  fromTemplate: string,
+  countTemplate: string,
+  now: Date,
+  id: string
+): Result {
+  const received = new Date(transfer.receivedAt)
+  const today = received.getFullYear() === now.getFullYear() && received.getMonth() === now.getMonth() && received.getDate() === now.getDate()
+  const time = today
+    ? received.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+    : received.toLocaleString(undefined, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
+  const singleFile = transfer.files.length === 1 ? transfer.files[0] : undefined
+  const extension = singleFile ? path.extname(singleFile).toLowerCase() : ""
+  const copyType = extension === ".txt" ? "text" : COPYABLE_IMAGE_EXTENSIONS.has(extension) ? "image" : undefined
+  const actions: ResultAction[] = []
+  if (singleFile && copyType) {
+    actions.push({
+      Name: `i18n:copy_${copyType}`,
+      Icon: { ImageType: "svg", ImageData: COPY_ICON },
+      IsDefault: true,
+      Action: async actionCtx => {
+        try {
+          if (copyType === "text") {
+            const text = await fs.promises.readFile(singleFile, "utf8")
+            await api.Copy(actionCtx, { type: "text", text })
+          } else {
+            await fs.promises.access(singleFile, fs.constants.R_OK)
+            await api.Copy(actionCtx, { type: "image", text: "", woxImage: { ImageType: "absolute", ImageData: singleFile } })
+          }
+        } catch (error) {
+          const template = await api.GetTranslation(actionCtx, `copy_${copyType}_failed`)
+          await api.Notify(actionCtx, util.format(template, String(error)))
+        }
+      }
+    })
+  }
+  actions.push({
+    Name: "i18n:open_receive_folder",
+    ...(copyType ? { Hotkey: "ctrl+enter" } : { IsDefault: true }),
+    Action: async actionCtx => {
+      try {
+        await fs.promises.access(transfer.directory)
+        const command = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open"
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(command, [transfer.directory], { detached: true, stdio: "ignore" })
+          child.once("error", reject)
+          child.once("spawn", () => {
+            child.unref()
+            resolve()
+          })
+        })
+      } catch (error) {
+        const template = await api.GetTranslation(actionCtx, "open_folder_failed")
+        await api.Notify(actionCtx, util.format(template, String(error)))
+      }
+    }
+  })
+
+  return {
+    Id: id,
+    IdentityKey: `receive:${transfer.sessionId}`,
+    Title: transfer.files.length ? path.basename(transfer.files[0]) : "i18n:receive_no_files",
+    SubTitle: `${util.format(fromTemplate, transfer.sender)} · ${time}`,
+    Group: today ? "i18n:receive_today" : "i18n:receive_history",
+    GroupScore: today ? 2 : 1,
+    Score: received.getTime(),
+    Tails: transfer.files.length > 1 ? [{ Type: "text", Text: util.format(countTemplate, transfer.files.length) }] : [],
+    Icon: { ImageType: "relative", ImageData: "images/app.png" },
+    Preview:
+      transfer.files.length === 1
+        ? { PreviewType: "file", PreviewData: transfer.files[0] }
+        : { PreviewType: "text", PreviewData: transfer.files.map(file => `• ${path.basename(file)}`).join("\n") },
+    Actions: actions,
+    ...(transfer.files.length > 0
+      ? {
+          Restore: {
+            Data: {
+              kind: "receive",
+              sessionId: transfer.sessionId
+            }
+          }
+        }
+      : {})
+  }
+}
 
 function receiveHistoryRows(search: string, fromTemplate: string, countTemplate: string): ResultRow[] {
   const term = search.trim().toLowerCase()
@@ -421,82 +558,70 @@ function receiveHistoryRows(search: string, fromTemplate: string, countTemplate:
   const results: ResultRow[] = transfers.map(transfer => {
     const received = new Date(transfer.receivedAt)
     const today = received.getFullYear() === now.getFullYear() && received.getMonth() === now.getMonth() && received.getDate() === now.getDate()
-    const time = today
-      ? received.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
-      : received.toLocaleString(undefined, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
-    const singleFile = transfer.files.length === 1 ? transfer.files[0] : undefined
-    const extension = singleFile ? path.extname(singleFile).toLowerCase() : ""
-    const copyType = extension === ".txt" ? "text" : COPYABLE_IMAGE_EXTENSIONS.has(extension) ? "image" : undefined
-    const actions: ResultAction[] = []
-    if (singleFile && copyType) {
-      actions.push({
-        Name: `i18n:copy_${copyType}`,
-        Icon: { ImageType: "svg", ImageData: COPY_ICON },
-        IsDefault: true,
-        Action: async actionCtx => {
-          try {
-            if (copyType === "text") {
-              const text = await fs.promises.readFile(singleFile, "utf8")
-              await api.Copy(actionCtx, { type: "text", text })
-            } else {
-              await fs.promises.access(singleFile, fs.constants.R_OK)
-              await api.Copy(actionCtx, { type: "image", text: "", woxImage: { ImageType: "absolute", ImageData: singleFile } })
-            }
-          } catch (error) {
-            const template = await api.GetTranslation(actionCtx, `copy_${copyType}_failed`)
-            await api.Notify(actionCtx, util.format(template, String(error)))
-          }
-        }
-      })
-    }
-    actions.push({
-      Name: "i18n:open_receive_folder",
-      ...(copyType ? { Hotkey: "ctrl+enter" } : { IsDefault: true }),
-      Action: async actionCtx => {
-        try {
-          await fs.promises.access(transfer.directory)
-          const command = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open"
-          await new Promise<void>((resolve, reject) => {
-            const child = spawn(command, [transfer.directory], { detached: true, stdio: "ignore" })
-            child.once("error", reject)
-            child.once("spawn", () => {
-              child.unref()
-              resolve()
-            })
-          })
-        } catch (error) {
-          const template = await api.GetTranslation(actionCtx, "open_folder_failed")
-          await api.Notify(actionCtx, util.format(template, String(error)))
-        }
-      }
-    })
     return {
       // Group and score can only be set when Wox adds a row.
       key: JSON.stringify([transfer.sessionId, transfer.receivedAt, today]),
       version: JSON.stringify(transfer),
-      render: id => ({
-        Id: id,
-        IdentityKey: `receive:${transfer.sessionId}`,
-        Title: transfer.files.length ? path.basename(transfer.files[0]) : "i18n:receive_no_files",
-        SubTitle: `${util.format(fromTemplate, transfer.sender)} · ${time}`,
-        Group: today ? "i18n:receive_today" : "i18n:receive_history",
-        GroupScore: today ? 2 : 1,
-        Score: received.getTime(),
-        Tails: transfer.files.length > 1 ? [{ Type: "text", Text: util.format(countTemplate, transfer.files.length) }] : [],
-        Icon: { ImageType: "relative", ImageData: "images/app.png" },
-        Preview:
-          transfer.files.length === 1
-            ? { PreviewType: "file", PreviewData: transfer.files[0] }
-            : { PreviewType: "text", PreviewData: transfer.files.map(file => `• ${path.basename(file)}`).join("\n") },
-        Actions: actions
-      })
+      render: id => buildReceiveHistoryResult(transfer, fromTemplate, countTemplate, now, id)
     }
   })
   if (!results.length) results.push({ key: "", version: "empty", render: id => ({ Id: id, Title: "i18n:receive_empty", Icon: { ImageType: "relative", ImageData: "images/app.png" } }) })
   return results
 }
 
-function deviceRows(payload: SendPayload | undefined, sendToTpl: string, filesToSend: string): ResultRow[] {
+function buildDeviceResult(
+  device: LocalSendDevice,
+  payload: SendPayload | undefined,
+  sendToTpl: string,
+  filesToSend: string,
+  resultId: string,
+  restorable: boolean
+): Result {
+  const files = Array.isArray(payload) ? payload : []
+  const deviceKey = device.fingerprint || device.ip
+  const result: Result = {
+    Id: resultId,
+    Title: payload ? util.format(sendToTpl, device.alias) : device.alias,
+    SubTitle: formatDeviceSubtitle(device),
+    Icon: { ImageType: "relative", ImageData: "images/app.png" }
+  }
+  if (restorable && (payload === undefined || typeof payload === "string")) {
+    result.IdentityKey = typeof payload === "string" ? `send-text:${deviceKey}:${payload}` : `device:${deviceKey}`
+    // Discovered peers have volatile LAN IPs and availability, so exclude from Homepage and refresh dynamically.
+    result.Restore = {
+      Dynamic: true,
+      ExcludeFromHomepage: true,
+      Data: {
+        kind: typeof payload === "string" ? "send-text" : "device",
+        fingerprint: device.fingerprint,
+        ip: device.ip,
+        ...(typeof payload === "string" ? { text: payload } : {})
+      }
+    }
+  }
+  if (payload) {
+    result.Preview = {
+      PreviewType: files.length === 1 ? "file" : "text",
+      PreviewData: typeof payload === "string" ? payload : files.length === 1 ? files[0] : `${filesToSend}\n${files.map(p => `• ${p}`).join("\n")}`,
+      PreviewProperties: {
+        "i18n:device_label": device.alias,
+        "i18n:ip_label": device.ip,
+        "i18n:protocol_label": device.protocol.toUpperCase(),
+        ...(files.length ? { "i18n:file_count_label": files.length.toString() } : {})
+      }
+    }
+    result.Actions = [
+      {
+        Name: "i18n:send",
+        PreventHideAfterAction: true,
+        Action: createSendAction(device, payload, resultId)
+      }
+    ]
+  }
+  return result
+}
+
+function deviceRows(payload: SendPayload | undefined, sendToTpl: string, filesToSend: string, restorable: boolean): ResultRow[] {
   if (!cachedDevices.length) {
     const waiting = !hasScanned || !!currentScan
     return [
@@ -526,38 +651,10 @@ function deviceRows(payload: SendPayload | undefined, sendToTpl: string, filesTo
       }
     ]
   }
-  const files = Array.isArray(payload) ? payload : []
   return cachedDevices.map(device => ({
     key: device.fingerprint || device.ip,
     version: JSON.stringify(device),
-    render: resultId => {
-      const result: Result = {
-        Id: resultId,
-        Title: payload ? util.format(sendToTpl, device.alias) : device.alias,
-        SubTitle: formatDeviceSubtitle(device),
-        Icon: { ImageType: "relative", ImageData: "images/app.png" }
-      }
-      if (payload) {
-        result.Preview = {
-          PreviewType: files.length === 1 ? "file" : "text",
-          PreviewData: typeof payload === "string" ? payload : files.length === 1 ? files[0] : `${filesToSend}\n${files.map(p => `• ${p}`).join("\n")}`,
-          PreviewProperties: {
-            "i18n:device_label": device.alias,
-            "i18n:ip_label": device.ip,
-            "i18n:protocol_label": device.protocol.toUpperCase(),
-            ...(files.length ? { "i18n:file_count_label": files.length.toString() } : {})
-          }
-        }
-        result.Actions = [
-          {
-            Name: "i18n:send",
-            PreventHideAfterAction: true,
-            Action: createSendAction(device, payload, resultId)
-          }
-        ]
-      }
-      return result
-    }
+    render: resultId => buildDeviceResult(device, payload, sendToTpl, filesToSend, resultId, restorable)
   }))
 }
 

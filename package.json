@@ -33,7 +33,7 @@
     "typescript-eslint": "^8.45.0"
   },
   "dependencies": {
-    "@wox-launcher/wox-plugin": "^0.0.144",
+    "@wox-launcher/wox-plugin": "^0.0.154",
     "node-forge": "1.4.2",
     "uuid": "^11.0.0"
   }

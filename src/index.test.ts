@@ -332,6 +332,70 @@ it("lists cached devices and refreshes visible results after background scans", 
   const [pdfResult] = await plugin.query(ctx, query("input", { TriggerKeyword: "receive", Search: "report.pdf" }))
   expect(pdfResult.Actions).toMatchObject([{ Name: "i18n:open_receive_folder", IsDefault: true }])
   expect(pdfResult.Actions?.[0].Hotkey).toBeUndefined()
+  expect(pdfResult.IdentityKey).toBe("receive:pdf-transfer")
+  expect(pdfResult.Restore).toEqual({ Data: { kind: "receive", sessionId: "pdf-transfer" } })
+  expect(selected.every(result => result.Restore === undefined)).toBe(true)
+  expect(messagePicker.every(result => result.Restore === undefined)).toBe(true)
+  expect(typedPicker[0].IdentityKey).toBe(`send-text:${phone.fingerprint}:${typedMessage}`)
+  expect(typedPicker[0].Restore).toEqual({
+    Dynamic: true,
+    ExcludeFromHomepage: true,
+    Data: { kind: "send-text", fingerprint: phone.fingerprint, ip: phone.ip, text: typedMessage }
+  })
+  expect(listed[0].IdentityKey).toBe(`device:${phone.fingerprint}`)
+  expect(listed[0].Restore).toEqual({
+    Dynamic: true,
+    ExcludeFromHomepage: true,
+    Data: { kind: "device", fingerprint: phone.fingerprint, ip: phone.ip }
+  })
+
+  if (!plugin.restoreQueryResult) throw new Error("Expected restoreQueryResult")
+  const restoredReceive = await plugin.restoreQueryResult(ctx, {
+    IdentityKey: "receive:pdf-transfer",
+    Data: { kind: "receive", sessionId: "pdf-transfer" },
+    Title: pdfResult.Title,
+    SubTitle: pdfResult.SubTitle || "",
+    Icon: pdfResult.Icon,
+    Env: {} as Query["Env"]
+  })
+  expect(restoredReceive?.Title).toBe("report.pdf")
+  expect(restoredReceive?.Actions).toHaveLength(1)
+
+  fs.rmSync(pdfDir, { recursive: true, force: true })
+  const deletedReceive = await plugin.restoreQueryResult(ctx, {
+    IdentityKey: "receive:pdf-transfer",
+    Data: { kind: "receive", sessionId: "pdf-transfer" },
+    Title: pdfResult.Title,
+    SubTitle: pdfResult.SubTitle || "",
+    Icon: pdfResult.Icon,
+    Env: {} as Query["Env"]
+  })
+  expect(deletedReceive).toBeNull()
+
+  const updatedPhone = { ...phone, alias: "New Phone", ip: "192.168.1.99" }
+  discovered(updatedPhone)
+  const restoredSend = await plugin.restoreQueryResult(ctx, {
+    IdentityKey: `send-text:${phone.fingerprint}:hi`,
+    Data: { kind: "send-text", fingerprint: phone.fingerprint, ip: phone.ip, text: "hi" },
+    Title: "Send to Phone",
+    SubTitle: phone.ip,
+    Icon: listed[0].Icon,
+    Env: {} as Query["Env"]
+  })
+  expect(restoredSend?.Title).toBe("Send to New Phone")
+  expect(restoredSend?.SubTitle).toContain("192.168.1.99")
+
+  await expect(
+    plugin.restoreQueryResult(ctx, {
+      IdentityKey: "device:missing-device",
+      Data: { kind: "device", fingerprint: "missing-device", ip: "10.0.0.1" },
+      Title: "Missing",
+      SubTitle: "10.0.0.1",
+      Icon: listed[0].Icon,
+      Env: {} as Query["Env"]
+    })
+  ).rejects.toThrow("LocalSend device unavailable")
+
   const unload = jest.mocked(api.OnUnload).mock.calls[0][1]
   await unload(ctx)
   await jest.advanceTimersByTimeAsync(60_000)
