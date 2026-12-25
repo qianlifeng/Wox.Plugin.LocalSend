@@ -290,10 +290,12 @@ export const plugin = {
       const cacheDir = await api.GetCacheFolder(ctx)
       try {
         receiveHistory = new ReceiveHistory(receiveDirectory)
-        watchReceiveDirectory()
+        if ((initParams as PluginInitParams & { BackgroundAllowed?: boolean }).BackgroundAllowed !== false) watchReceiveDirectory()
       } catch (error) {
         await api.Log(ctx, "Error", `Failed to load receive history: ${error}`)
       }
+      // Older Wox hosts run persistently and omit the permission snapshot.
+      if ((initParams as PluginInitParams & { BackgroundAllowed?: boolean }).BackgroundAllowed === false) return
       const receiver = await startReceiver(
         cacheDir,
         receiveDirectory,

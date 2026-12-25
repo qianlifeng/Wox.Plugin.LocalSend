@@ -9,6 +9,10 @@
   "Author": "qianlifeng",
   "Version": "0.1.8",
   "MinWoxVersion": "2.5.2",
+  "Lifecycle": {
+    "Mode": "background",
+    "Reason": "Listen for nearby devices and receive incoming LocalSend transfers."
+  },
   "Runtime": "nodejs",
   "Website": "https://github.com/qianlifeng/Wox.Plugin.LocalSend",
   "Entry": "index.js",
