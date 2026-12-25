@@ -1,3 +1,4 @@
+import { actionIcons } from "./actionIcons"
 import { ActionContext, Context, Plugin, PluginInitParams, PublicAPI, Query, RestoreQueryResultRequest, Result, ResultAction } from "@wox-launcher/wox-plugin"
 import { findDevices, LocalSendDevice, startDiscovery } from "./discovery"
 import { startReceiver } from "./receiver"
@@ -193,11 +194,13 @@ const createSendAction = (targetDevice: LocalSendDevice, payload: SendPayload, r
             result.Actions = [
               {
                 Name: "i18n:retry_send",
+                Icon: actionIcons.retry,
                 PreventHideAfterAction: true,
                 Action: createSendAction(targetDevice, payload, activeResultId)
               },
               {
                 Name: "i18n:refresh_devices",
+                Icon: actionIcons.update,
                 PreventHideAfterAction: true,
                 Action: async () => {
                   deviceList?.resume()
@@ -501,6 +504,7 @@ function buildReceiveHistoryResult(
   }
   actions.push({
     Name: "i18n:open_receive_folder",
+    Icon: actionIcons.openContainingFolder,
     ...(copyType ? { Hotkey: "ctrl+enter" } : { IsDefault: true }),
     Action: async actionCtx => {
       try {
@@ -613,6 +617,7 @@ function buildDeviceResult(
     result.Actions = [
       {
         Name: "i18n:send",
+        Icon: actionIcons.send,
         PreventHideAfterAction: true,
         Action: createSendAction(device, payload, resultId)
       }
@@ -638,6 +643,7 @@ function deviceRows(payload: SendPayload | undefined, sendToTpl: string, filesTo
             : [
                 {
                   Name: "i18n:retry",
+                  Icon: actionIcons.retry,
                   IsDefault: true,
                   PreventHideAfterAction: true,
                   Action: async ctx => {
