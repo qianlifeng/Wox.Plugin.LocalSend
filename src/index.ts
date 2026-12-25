@@ -396,7 +396,7 @@ export const plugin = {
     } else if (handoffFile !== undefined) {
       const stats = path.isAbsolute(handoffFile) ? await fs.promises.stat(handoffFile).catch(() => undefined) : undefined
       if (!stats?.isFile()) {
-        return [{ Title: "i18n:no_files", SubTitle: "i18n:handoff_file_missing", Icon: { ImageType: "relative", ImageData: "images/app.png" } }]
+        return [{ Title: "i18n:no_files", SubTitle: "i18n:handoff_file_missing", Icon: { ImageType: "relative", ImageData: "images/app.svg" } }]
       }
       payload = [handoffFile]
       transientPayload = true
@@ -404,7 +404,7 @@ export const plugin = {
       if (!query.Selection?.FilePaths?.length) return []
       const filePaths = expandDirectories(query.Selection.FilePaths)
       if (filePaths.length === 0) {
-        return [{ Title: "i18n:no_files", SubTitle: "i18n:folders_empty", Icon: { ImageType: "relative", ImageData: "images/app.png" } }]
+        return [{ Title: "i18n:no_files", SubTitle: "i18n:folders_empty", Icon: { ImageType: "relative", ImageData: "images/app.svg" } }]
       }
       payload = filePaths
       transientPayload = true
@@ -534,7 +534,7 @@ function buildReceiveHistoryResult(
     GroupScore: today ? 2 : 1,
     Score: received.getTime(),
     Tails: transfer.files.length > 1 ? [{ Type: "text", Text: util.format(countTemplate, transfer.files.length) }] : [],
-    Icon: { ImageType: "relative", ImageData: "images/app.png" },
+    Icon: { ImageType: "relative", ImageData: "images/app.svg" },
     Preview:
       transfer.files.length === 1
         ? { PreviewType: "file", PreviewData: transfer.files[0] }
@@ -569,7 +569,7 @@ function receiveHistoryRows(search: string, fromTemplate: string, countTemplate:
       render: id => buildReceiveHistoryResult(transfer, fromTemplate, countTemplate, now, id)
     }
   })
-  if (!results.length) results.push({ key: "", version: "empty", render: id => ({ Id: id, Title: "i18n:receive_empty", Icon: { ImageType: "relative", ImageData: "images/app.png" } }) })
+  if (!results.length) results.push({ key: "", version: "empty", render: id => ({ Id: id, Title: "i18n:receive_empty", Icon: { ImageType: "relative", ImageData: "images/app.svg" } }) })
   return results
 }
 
@@ -587,7 +587,7 @@ function buildDeviceResult(
     Id: resultId,
     Title: payload ? util.format(sendToTpl, device.alias) : device.alias,
     SubTitle: formatDeviceSubtitle(device),
-    Icon: { ImageType: "relative", ImageData: "images/app.png" }
+    Icon: { ImageType: "relative", ImageData: "images/app.svg" }
   }
   if (restorable && (payload === undefined || typeof payload === "string")) {
     result.IdentityKey = typeof payload === "string" ? `send-text:${deviceKey}:${payload}` : `device:${deviceKey}`
@@ -637,7 +637,7 @@ function deviceRows(payload: SendPayload | undefined, sendToTpl: string, filesTo
           Id: id,
           Title: waiting ? "i18n:scanning" : "i18n:no_devices_found",
           SubTitle: waiting ? "i18n:please_wait" : "i18n:check_localsend",
-          Icon: { ImageType: "relative", ImageData: "images/app.png" },
+          Icon: { ImageType: "relative", ImageData: "images/app.svg" },
           Actions: waiting
             ? []
             : [
